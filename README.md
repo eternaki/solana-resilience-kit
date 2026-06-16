@@ -8,16 +8,13 @@
 Public RPC endpoints rate-limit you. Private ones go down. Transactions get
 dropped during congestion or front-run in the mempool. `solana-resilience-kit`
 is a thin, dependency-light layer that sits between your app and the network and
-makes all of that someone else's problem.
-
-It plugs directly into web3.js v2.0's transport abstraction, so you keep the
-exact RPC API you already use:
+makes all of that someone else's problem — while keeping the exact web3.js v2.0
+API you already use.
 
 ```ts
-import { createSolanaRpcFromTransport } from "@solana/web3.js";
-import { createResilientTransport } from "solana-resilience-kit";
+import { createResilientRpc } from "solana-resilience-kit";
 
-const resilient = createResilientTransport({
+const { rpc, transport } = createResilientRpc({
   endpoints: [
     "https://api.mainnet-beta.solana.com",
     { url: "https://your-private-node.example.com", headers: { authorization: "Bearer …" }, weight: 5 },
@@ -26,23 +23,26 @@ const resilient = createResilientTransport({
   strategy: "least-latency",
 });
 
-const rpc = createSolanaRpcFromTransport(resilient.transport);
-
-// Same web3.js v2.0 API — now load-balanced, retried, and failed over.
+// Standard web3.js v2.0 — now load-balanced, retried, and failed over.
 const slot = await rpc.getSlot().send();
+
+transport.getHealth();   // per-endpoint circuit state, latency, failures
 ```
 
----
+## What you get
 
-## Why
-
-| Failure mode | What the kit does |
+| Capability | Module |
 | --- | --- |
-| Endpoint returns 429 / rate-limits | Detects it (status + `Retry-After` + node-health RPC codes), cools the endpoint down, routes elsewhere |
-| Endpoint is flaky / 5xx / times out | Per-endpoint **circuit breaker** trips, traffic moves to healthy nodes, the breaker probes recovery |
-| One node is slow | `least-latency` routing sends requests to the fastest healthy node (EWMA latency) |
-| Transient blip | Exponential backoff **with jitter** and automatic **failover** to the next endpoint |
-| You need visibility | Structured metric events stream to OpenTelemetry / Datadog (see [Observability](#observability)) |
+| Health-aware **load balancing** across endpoints (round-robin / weighted / least-latency / random) | `createResilientTransport` |
+| Per-endpoint **circuit breakers**, exponential **backoff + jitter**, automatic **failover** | `createResilientTransport` |
+| **Rate-limit** detection (HTTP 429 + `Retry-After` + node-health RPC codes) and cooldown | transport |
+| **Reliable transaction** sending: rebroadcast + confirmation tracking + blockhash-expiry detection | `ReliableSender` |
+| **Jito / MEV** bundle & transaction routing with automatic RPC fallback | `JitoClient` |
+| **Dynamic priority-fee** estimation (local percentile + pluggable providers like Helius) | `LocalFeeEstimator`, `HttpFeeProvider` |
+| Plug-and-play **wallet** integration | `solana-resilience-kit/wallet` |
+| **Observability**: OpenTelemetry + Datadog exporters (+ in-memory) | `solana-resilience-kit/observability` |
+| **Diagnostics CLI**: RPC health, latency benchmark, transaction watch | `srk` |
+| **Network simulation** harness for deterministic tests | `solana-resilience-kit/testing` |
 
 ## Install
 
@@ -50,44 +50,123 @@ const slot = await rpc.getSlot().send();
 pnpm add solana-resilience-kit @solana/web3.js
 ```
 
-`@solana/web3.js@^2.0.0` is a peer dependency.
+`@solana/web3.js@^2.0.0` is a peer dependency. `@opentelemetry/api` and a Datadog
+StatsD client (e.g. `hot-shots`) are only needed if you use those exporters.
 
-## Core concepts
+## Resilient transport
 
-### Resilient transport
-
-A `ResilientTransport` wraps N endpoints and exposes a single `transport`
-function that is structurally identical to a web3.js v2.0 transport. Every
-request is routed to a healthy endpoint and retried/failed-over on transport
-errors.
+Spreads traffic across endpoints and retries/fails-over on transport errors.
+Ordinary JSON-RPC program errors (a failed simulation, say) pass straight
+through to your client untouched — only node-health problems trigger failover.
 
 ```ts
+import { createResilientTransport } from "solana-resilience-kit";
+import { createSolanaRpcFromTransport } from "@solana/web3.js";
+
 const resilient = createResilientTransport({
   endpoints: [/* … */],
-  strategy: "least-latency",          // "round-robin" | "weighted" | "least-latency" | "random"
-  maxRetries: 3,                       // additional attempts after the first
+  strategy: "least-latency",       // round-robin | weighted | least-latency | random
+  maxRetries: 3,                   // extra attempts after the first, each may pick a new endpoint
   backoff: { baseMs: 200, maxMs: 5_000, factor: 2, jitter: 0.5 },
   circuitBreaker: { failureThreshold: 5, resetTimeoutMs: 10_000 },
   requestTimeoutMs: 15_000,
-  metrics: mySink,                     // optional MetricsSink
 });
 
-resilient.getHealth();   // EndpointHealth[] — circuit state, latency, failures
-resilient.healthyCount;  // eligible endpoints right now
+const rpc = createSolanaRpcFromTransport(resilient.transport);
 ```
 
-### Failure classification
+## Reliable transactions
 
-Transport errors are categorized (`timeout`, `rate-limit`, `server-error`,
-`network`, `rpc-error`) so the retry logic only retries what makes sense.
-Ordinary JSON-RPC program errors (e.g. a failed simulation) pass straight
-through to your RPC client untouched — only node-health problems trigger
-failover.
+Survives congestion: re-broadcasts on a cadence and polls for the target
+commitment, stopping early when the blockhash expires.
+
+```ts
+import { createReliableSender, createWeb3SenderRpc, JitoClient } from "solana-resilience-kit";
+
+const sender = createReliableSender({
+  rpc: createWeb3SenderRpc(rpc),   // adapts a web3.js v2.0 Rpc
+  jito: new JitoClient(),          // optional — enables the "jito" route
+  commitment: "confirmed",
+  rebroadcastIntervalMs: 2_000,
+  timeoutMs: 60_000,
+});
+
+const result = await sender.sendAndConfirm(
+  { base64Tx, signature, lastValidBlockHeight },
+  { route: "jito" },              // tries Jito, falls back to RPC automatically
+);
+// → { outcome: "confirmed", route, attempts, elapsedMs, slot }
+```
+
+## Jito / MEV routing
+
+```ts
+import { JitoClient, pickTipAccount } from "solana-resilience-kit";
+
+const jito = new JitoClient({ blockEngineUrl: "https://mainnet.block-engine.jito.wtf" });
+const tipAccount = pickTipAccount(await jito.getTipAccounts()); // add a tip transfer to your tx
+await jito.sendBundle([base64Tx1, base64Tx2]);                  // atomic bundle (≤ 5 txs)
+```
+
+## Dynamic fee estimation
+
+```ts
+import { FeeEstimatorChain, HttpFeeProvider, LocalFeeEstimator } from "solana-resilience-kit";
+
+// Prefer an external provider, fall back to local cluster estimation.
+const fees = new FeeEstimatorChain([
+  new HttpFeeProvider({ url: "https://mainnet.helius-rpc.com/?api-key=…" }),
+  new LocalFeeEstimator(feeRpc), // feeRpc.getRecentPrioritizationFees(...)
+]);
+
+const { microLamports } = await fees.estimate({ level: "high", accountKeys });
+```
+
+## Observability
+
+```ts
+import { createResilientRpc } from "solana-resilience-kit";
+import { OpenTelemetryMetrics, DatadogMetrics, CompositeMetrics } from "solana-resilience-kit/observability";
+
+const metrics = new CompositeMetrics(
+  new OpenTelemetryMetrics(meter),     // @opentelemetry/api Meter
+  new DatadogMetrics(statsdClient),    // e.g. hot-shots
+);
+
+const { rpc } = createResilientRpc({ endpoints, metrics });
+```
+
+Exports request counts/latency, retries, failovers, circuit transitions, and
+transaction outcomes — tagged by endpoint, method, and failure kind.
+
+## Wallet integration
+
+```ts
+import { wrapWallet, createWeb3Serializer } from "solana-resilience-kit/wallet";
+
+const resilientWallet = wrapWallet({
+  wallet,                              // any signer with signTransaction(tx)
+  sender,                              // a ReliableSender
+  serializer: createWeb3Serializer(),  // web3.js v2.0 serialization
+  defaultRoute: "jito",
+});
+
+await resilientWallet.signAndSend(tx, { lastValidBlockHeight });
+```
+
+## Diagnostics CLI
+
+```bash
+npx srk health    --endpoints https://a,https://b
+npx srk benchmark --endpoints https://a,https://b --samples 50
+npx srk watch <signature> --endpoints https://a
+# add --json for machine-readable output
+```
 
 ## Testing without a cluster
 
-The kit ships a deterministic network simulator so you can unit-test resilience
-behaviour (drops, latency, rate-limits) with a virtual clock and seeded RNG.
+A deterministic simulator (virtual clock + seeded RNG + scriptable transport)
+lets you unit-test resilience behaviour — drops, latency, rate-limits, failover.
 
 ```ts
 import { createResilientTransport } from "solana-resilience-kit";
@@ -107,16 +186,15 @@ const rt = createResilientTransport({
 const res = await rt.transport({ payload: { method: "getSlot" } });
 ```
 
-## Roadmap (in this repo)
+## Feature checklist
 
-- [x] Resilient web3.js v2.0 transport: load balancing, circuit breaker, backoff, failover
-- [x] Network simulation harness (drops / latency / rate-limit) + virtual clock
-- [ ] Reliable transaction sender (rebroadcast + confirmation tracking)
-- [ ] Jito / MEV bundle routing with RPC fallback
-- [ ] Dynamic priority-fee estimation (local + pluggable providers)
-- [ ] Plug-and-play wallet-adapter integration
-- [ ] Observability exporters (OpenTelemetry, Datadog)
-- [ ] `srk` diagnostics CLI (RPC health, tx watch, endpoint benchmark)
+- [x] web3.js v2.0 transport: load balancing, circuit breakers, backoff, failover
+- [x] Wallet-adapter integration
+- [x] Jito / MEV routing with automatic RPC fallback
+- [x] External + local dynamic fee estimation
+- [x] Observability exporters (OpenTelemetry, Datadog)
+- [x] Diagnostics CLI
+- [x] Network-drop / latency simulation tests, 90%+ coverage
 
 ## Development
 
@@ -126,7 +204,8 @@ pnpm run check        # typecheck + lint + tests with coverage
 pnpm run build        # bundle (ESM + CJS + d.ts) via tsup
 ```
 
-Coverage threshold is enforced at 90% lines/functions.
+Coverage thresholds are enforced (90% lines/functions/statements, 85% branches).
+See [`examples/quickstart.ts`](./examples/quickstart.ts) for end-to-end wiring.
 
 ## License
 
