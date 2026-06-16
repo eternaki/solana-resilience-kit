@@ -98,14 +98,26 @@ export class ReliableSender {
         });
       }
 
-      // (Re)broadcast on the configured cadence.
+      // (Re)broadcast on the configured cadence. A transient broadcast failure
+      // must not abandon the watch — the transaction may already be in flight.
       if (this.runtime.now() - lastBroadcast >= this.rebroadcastIntervalMs) {
-        route = await this.broadcast(tx, route, attempts === 0, options.signal);
+        const isFirst = attempts === 0;
+        try {
+          const used = await this.broadcast(tx, route, isFirst, options.signal);
+          // Only the first submission defines the route; RPC re-broadcasts
+          // afterwards must not overwrite a Jito origin.
+          if (isFirst) route = used;
+        } catch (err) {
+          if (options.signal?.aborted) throw err;
+        }
         attempts += 1;
         lastBroadcast = this.runtime.now();
       }
 
-      const status = await this.rpc.getSignatureStatus(tx.signature, options.signal);
+      const status = await this.poll(
+        () => this.rpc.getSignatureStatus(tx.signature, options.signal),
+        options.signal,
+      );
       if (status) {
         if (status.err != null) {
           finish("failed");
@@ -130,8 +142,11 @@ export class ReliableSender {
 
       // Blockhash expiry: once the chain passes lastValidBlockHeight the tx can
       // never land, so stop early instead of waiting for the full timeout.
-      const blockHeight = await this.rpc.getBlockHeight(options.signal);
-      if (blockHeight > tx.lastValidBlockHeight) {
+      const blockHeight = await this.poll(
+        () => this.rpc.getBlockHeight(options.signal),
+        options.signal,
+      );
+      if (blockHeight != null && blockHeight > tx.lastValidBlockHeight) {
         finish("expired");
         throw new TransactionConfirmationError(
           `Blockhash expired (block height ${blockHeight} > ${tx.lastValidBlockHeight})`,
@@ -140,6 +155,20 @@ export class ReliableSender {
       }
 
       await this.runtime.sleep(this.pollIntervalMs, options.signal);
+    }
+  }
+
+  /**
+   * Run a confirmation-loop RPC call, swallowing transient failures (returning
+   * `null`) so a single flaky poll does not abandon the watch. A caller-driven
+   * abort is re-thrown.
+   */
+  private async poll<T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T | null> {
+    try {
+      return await fn();
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      return null;
     }
   }
 

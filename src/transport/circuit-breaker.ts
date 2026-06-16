@@ -12,11 +12,15 @@ const DEFAULTS: Required<CircuitBreakerConfig> = {
  * - `closed`: requests flow; consecutive failures are counted. Reaching
  *   `failureThreshold` trips the breaker to `open`.
  * - `open`: requests are rejected fast. After `resetTimeoutMs` the breaker
- *   moves to `half-open` to probe recovery.
+ *   becomes eligible to probe (`half-open`).
  * - `half-open`: a limited number of trial requests are allowed; enough
  *   successes close the breaker, any failure re-opens it.
  *
- * The clock is injected so tests can advance time deterministically.
+ * The clock is injected so tests can advance time deterministically. Read
+ * accessors ({@link currentState}, {@link allowsRequest}) are **pure** — the
+ * `open → half-open` transition is only committed when a request result is
+ * recorded via {@link onSuccess} / {@link onFailure}, so observing health never
+ * mutates state.
  */
 export class CircuitBreaker {
   private state: CircuitState = "closed";
@@ -39,11 +43,9 @@ export class CircuitBreaker {
       config.halfOpenSuccessThreshold ?? DEFAULTS.halfOpenSuccessThreshold;
   }
 
-  /** Current state, lazily transitioning `open -> half-open` once the timeout elapses. */
+  /** Effective state, treating an elapsed `open` as `half-open`. Pure (no mutation). */
   get currentState(): CircuitState {
-    if (this.state === "open" && this.now() - this.openedAt >= this.resetTimeoutMs) {
-      this.transition("half-open");
-    }
+    if (this.state === "open" && this.isResetDue()) return "half-open";
     return this.state;
   }
 
@@ -51,18 +53,17 @@ export class CircuitBreaker {
     return this.consecutiveFailures;
   }
 
-  /** Whether a request may be attempted right now. */
+  /** Whether a request may be attempted right now. Pure (no mutation). */
   allowsRequest(): boolean {
     return this.currentState !== "open";
   }
 
   /** Record a successful request, possibly closing the breaker. */
   onSuccess(): void {
-    if (this.currentState === "half-open") {
+    this.commitHalfOpenIfDue();
+    if (this.state === "half-open") {
       this.halfOpenSuccesses += 1;
-      if (this.halfOpenSuccesses >= this.halfOpenSuccessThreshold) {
-        this.reset();
-      }
+      if (this.halfOpenSuccesses >= this.halfOpenSuccessThreshold) this.reset();
       return;
     }
     this.consecutiveFailures = 0;
@@ -70,13 +71,24 @@ export class CircuitBreaker {
 
   /** Record a failed request, possibly opening the breaker. */
   onFailure(): void {
-    if (this.currentState === "half-open") {
+    this.commitHalfOpenIfDue();
+    if (this.state === "half-open") {
       this.trip();
       return;
     }
     this.consecutiveFailures += 1;
-    if (this.consecutiveFailures >= this.failureThreshold) {
-      this.trip();
+    if (this.consecutiveFailures >= this.failureThreshold) this.trip();
+  }
+
+  private isResetDue(): boolean {
+    return this.now() - this.openedAt >= this.resetTimeoutMs;
+  }
+
+  /** Commit the lazy `open → half-open` transition when probing is due. */
+  private commitHalfOpenIfDue(): void {
+    if (this.state === "open" && this.isResetDue()) {
+      this.halfOpenSuccesses = 0;
+      this.transition("half-open");
     }
   }
 

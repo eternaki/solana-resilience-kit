@@ -116,6 +116,7 @@ export class JitoClient {
       if (parsed.error) {
         throw new Error(parsed.error.message ?? `Jito ${method} error ${parsed.error.code}`);
       }
+      if (parsed.result === undefined) throw new Error(`Jito ${method} returned no result`);
       return parsed.result as T;
     } finally {
       clearTimeout(timer);

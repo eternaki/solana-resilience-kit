@@ -1,6 +1,6 @@
 import pc from "picocolors";
 import { EndpointState } from "../health/endpoint-state.js";
-import type { SenderRpc, SignatureStatus } from "../transactions/types.js";
+import type { Commitment, SenderRpc, SignatureStatus } from "../transactions/types.js";
 import type { FetchLike } from "../transport/http-transport.js";
 import {
   type ResilientTransport,
@@ -203,6 +203,8 @@ export interface WatchOptions {
   signature: string;
   /** RPC surface used to look up signature status. */
   rpc: SenderRpc;
+  /** Commitment level that counts as settled. Default `confirmed`. */
+  commitment?: Commitment;
   /** Delay between polls in ms. Default 1000. */
   pollIntervalMs?: number;
   /** Maximum number of polls before giving up. Default 30. */
@@ -213,10 +215,13 @@ export interface WatchOptions {
   io?: CliIo;
 }
 
-/** Whether a status represents a terminal (no-more-polling) outcome. */
-function isTerminal(status: SignatureStatus): boolean {
+const COMMITMENT_RANK: Record<Commitment, number> = { processed: 1, confirmed: 2, finalized: 3 };
+
+/** Whether a status is terminal: it failed, or reached the desired commitment. */
+function isTerminal(status: SignatureStatus, desired: Commitment): boolean {
   if (status.err != null) return true;
-  return status.confirmationStatus === "confirmed" || status.confirmationStatus === "finalized";
+  if (!status.confirmationStatus) return false;
+  return COMMITMENT_RANK[status.confirmationStatus] >= COMMITMENT_RANK[desired];
 }
 
 /**
@@ -230,6 +235,7 @@ export async function watchCommand(opts: WatchOptions): Promise<SignatureStatus 
   const sleep = opts.runtime?.sleep ?? defaultSleep;
   const pollIntervalMs = opts.pollIntervalMs ?? 1000;
   const maxPolls = opts.maxPolls ?? 30;
+  const commitment = opts.commitment ?? "confirmed";
 
   let last: SignatureStatus | null = null;
   for (let poll = 1; poll <= maxPolls; poll++) {
@@ -242,7 +248,7 @@ export async function watchCommand(opts: WatchOptions): Promise<SignatureStatus 
           ? pc.red(`poll ${poll}: failed (${JSON.stringify(status.err)})`)
           : `poll ${poll}: ${state}${status.slot != null ? ` @ slot ${status.slot}` : ""}`;
       io.log(label);
-      if (isTerminal(status)) return status;
+      if (isTerminal(status, commitment)) return status;
     } else {
       io.log(`poll ${poll}: not found`);
     }

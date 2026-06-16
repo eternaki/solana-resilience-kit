@@ -126,6 +126,23 @@ describe("createHttpTransport", () => {
     expect(err.kind).toBe("timeout");
   });
 
+  it("enforces the timeout while the response body is still streaming", async () => {
+    // Headers arrive instantly (ok), but the body never resolves until aborted.
+    const fetchImpl: FetchLike = async (_url, init) => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => null },
+      text: () =>
+        new Promise<string>((_resolve, reject) => {
+          init.signal?.addEventListener("abort", () => reject(init.signal?.reason));
+        }),
+    });
+    const t = createHttpTransport({ url: "http://a" }, { fetchImpl, requestTimeoutMs: 5 });
+    const err = await rejection(t(req));
+    expect(err).toBeInstanceOf(TransportError);
+    expect(err.kind).toBe("timeout");
+  });
+
   it("propagates a caller-initiated abort without wrapping it", async () => {
     const controller = new AbortController();
     const fetchImpl: FetchLike = (_url, init) =>

@@ -105,7 +105,10 @@ export class ResilientTransport {
 
     const totalAttempts = this.maxRetries + 1;
     for (let attempt = 1; attempt <= totalAttempts; attempt++) {
-      const endpoint = this.balancer.pick(this.states, tried);
+      // Prefer an endpoint not yet tried this request; otherwise fall back to
+      // re-using any still-eligible endpoint (so a single endpoint, or one that
+      // recovered after backoff, is retried up to maxRetries).
+      const endpoint = this.balancer.pick(this.states, tried) ?? this.balancer.pick(this.states);
       if (!endpoint) {
         if (errors.length > 0) throw new AllEndpointsFailedError(attempt - 1, errors);
         throw new NoHealthyEndpointError(this.states.length);

@@ -156,6 +156,50 @@ describe("ReliableSender", () => {
     expect(rpc.sends).toBe(0);
   });
 
+  it("keeps reporting the Jito route even after an RPC re-broadcast", async () => {
+    const { clock } = setup();
+    // Stays unconfirmed long enough to trigger a re-broadcast, then confirms.
+    const rpc = fakeRpc({
+      statuses: [null, null, { confirmationStatus: "confirmed", err: null }],
+      blockHeights: 100,
+    });
+    const jito = { sendTransaction: async () => "sig-1" } as unknown as JitoClient;
+    const sender = new ReliableSender({
+      rpc,
+      jito,
+      runtime: clock.asRuntime(),
+      pollIntervalMs: 100,
+      rebroadcastIntervalMs: 100,
+    });
+    const res = await sender.sendAndConfirm(TX, { route: "jito" });
+    expect(res.route).toBe("jito"); // not overwritten by the RPC re-broadcast
+    expect(rpc.sends).toBeGreaterThanOrEqual(1); // a re-broadcast did happen via RPC
+  });
+
+  it("survives a transient signature-status failure and still confirms", async () => {
+    const { clock } = setup();
+    let statusCalls = 0;
+    const rpc: SenderRpc & { sends: number } = {
+      sends: 0,
+      async sendRawTransaction() {
+        rpc.sends += 1;
+        return TX.signature;
+      },
+      async getSignatureStatus(): Promise<SignatureStatus | null> {
+        statusCalls += 1;
+        if (statusCalls === 1) throw new Error("RPC flap");
+        return { confirmationStatus: "confirmed", err: null, slot: 3 };
+      },
+      async getBlockHeight() {
+        return 100;
+      },
+    };
+    const sender = new ReliableSender({ rpc, runtime: clock.asRuntime(), pollIntervalMs: 50 });
+    const res = await sender.sendAndConfirm(TX);
+    expect(res.outcome).toBe("confirmed");
+    expect(res.slot).toBe(3);
+  });
+
   it("falls back to RPC when Jito submission fails", async () => {
     const { clock, events, metrics } = setup();
     const rpc = fakeRpc({

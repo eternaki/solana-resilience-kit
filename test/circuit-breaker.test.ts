@@ -65,6 +65,23 @@ describe("CircuitBreaker", () => {
     expect(cb.currentState).toBe("closed");
   });
 
+  it("does not fire state-change callbacks on reads (pure observation)", () => {
+    const onChange = vi.fn();
+    const c = clock();
+    const cb = new CircuitBreaker({ failureThreshold: 1, resetTimeoutMs: 100 }, c.now, onChange);
+    cb.onFailure();
+    onChange.mockClear();
+    c.advance(100);
+    // Reading state after the timeout must not commit the half-open transition.
+    expect(cb.currentState).toBe("half-open");
+    expect(cb.allowsRequest()).toBe(true);
+    expect(cb.currentState).toBe("half-open");
+    expect(onChange).not.toHaveBeenCalled();
+    // Recording a result commits it.
+    cb.onSuccess();
+    expect(onChange).toHaveBeenCalledWith("half-open");
+  });
+
   it("re-opens immediately on a half-open failure", () => {
     const c = clock();
     const cb = new CircuitBreaker({ failureThreshold: 1, resetTimeoutMs: 100 }, c.now);

@@ -73,10 +73,11 @@ describe("ResilientTransport", () => {
     expect(err.kind).toBe("rpc-error");
   });
 
-  it("throws AllEndpointsFailedError once every endpoint is exhausted", async () => {
+  it("throws AllEndpointsFailedError after exhausting all attempts (reusing endpoints)", async () => {
     const { clock, runtime } = setup();
     const rt = createResilientTransport({
       strategy: "round-robin",
+      maxRetries: 3, // 4 attempts across 2 endpoints -> endpoints get reused
       endpoints: [
         {
           url: "http://a",
@@ -91,7 +92,27 @@ describe("ResilientTransport", () => {
     });
     const err = await rejection(rt.transport(payload));
     expect(err).toBeInstanceOf(AllEndpointsFailedError);
-    expect(err.errors).toHaveLength(2);
+    expect(err.errors).toHaveLength(4);
+  });
+
+  it("retries a single endpoint after backoff", async () => {
+    const { clock, runtime } = setup();
+    const rt = createResilientTransport({
+      maxRetries: 3,
+      circuitBreaker: { failureThreshold: 10 }, // stays closed across the failure
+      endpoints: [
+        {
+          url: "http://a",
+          transport: createMockTransport([fail("server-error"), ok({ slot: 5 })], {
+            clock,
+            endpoint: "a",
+          }),
+        },
+      ],
+      runtime,
+    });
+    const res = await rt.transport<{ result: { slot: number } }>(payload);
+    expect(res.result.slot).toBe(5);
   });
 
   it("caps attempts at maxRetries + 1", async () => {

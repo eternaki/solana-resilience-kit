@@ -25,6 +25,7 @@ export class EndpointState {
   private requests = 0;
   private failures = 0;
   private cooldownUntil = 0;
+  private hasSample = false;
 
   constructor(
     config: EndpointConfig,
@@ -55,14 +56,19 @@ export class EndpointState {
     return this.avgLatency;
   }
 
+  /** Whether at least one successful latency sample has been recorded. */
+  get sampled(): boolean {
+    return this.hasSample;
+  }
+
   /** Record a successful request and fold its latency into the EWMA. */
   recordSuccess(latencyMs: number): void {
     this.requests += 1;
     this.lastLatency = latencyMs;
-    this.avgLatency =
-      this.avgLatency === 0
-        ? latencyMs
-        : EWMA_ALPHA * latencyMs + (1 - EWMA_ALPHA) * this.avgLatency;
+    this.avgLatency = this.hasSample
+      ? EWMA_ALPHA * latencyMs + (1 - EWMA_ALPHA) * this.avgLatency
+      : latencyMs;
+    this.hasSample = true;
     this.breaker.onSuccess();
   }
 

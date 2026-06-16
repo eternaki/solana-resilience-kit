@@ -76,8 +76,7 @@ export class LoadBalancer {
   }
 }
 
-/** Unprobed endpoints (avg latency 0) sort ahead of everything else. */
+/** Unprobed endpoints sort ahead of everything else so they get sampled. */
 function score(endpoint: EndpointState): number {
-  const avg = endpoint.averageLatency;
-  return avg === 0 ? -1 : avg;
+  return endpoint.sampled ? endpoint.averageLatency : -1;
 }

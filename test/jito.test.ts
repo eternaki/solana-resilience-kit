@@ -112,6 +112,18 @@ describe("JitoClient", () => {
     expect(err.message).toBe("bundle rejected");
   });
 
+  it("throws when the response omits the result field", async () => {
+    const fetchImpl: FetchLike = async () => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => null },
+      text: async () => JSON.stringify({ jsonrpc: "2.0", id: 1 }),
+    });
+    const client = new JitoClient({ fetchImpl });
+    const err = await rejection(client.sendTransaction("TX"));
+    expect(err.message).toContain("no result");
+  });
+
   it("maps a non-ok HTTP status to an error", async () => {
     const fetchImpl: FetchLike = async () => ({
       ok: false,

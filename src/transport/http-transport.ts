@@ -66,15 +66,23 @@ export function createHttpTransport(
     const onExternalAbort = () => controller.abort(request.signal?.reason);
     request.signal?.addEventListener("abort", onExternalAbort, { once: true });
 
-    let response: FetchResponse;
     try {
-      response = await doFetch(endpoint.url, {
+      const response = await doFetch(endpoint.url, {
         method: "POST",
         headers,
         body: JSON.stringify(request.payload),
         signal: controller.signal,
       });
+      if (!response.ok) throw httpError(response, endpoint.url);
+      // Read the body inside the timeout window: a server that sends headers
+      // fast but streams the body slowly must not escape `requestTimeoutMs`.
+      const raw = await response.text();
+      const parsed = safeParse(raw, endpoint.url);
+      assertHealthyRpcResult(parsed, endpoint.url);
+      return parsed as TResponse;
     } catch (cause) {
+      // Preserve already-classified transport errors (HTTP status, node-health).
+      if (cause instanceof TransportError) throw cause;
       // Distinguish a caller-initiated cancel from a timeout/network failure.
       if (request.signal?.aborted) throw request.signal.reason ?? cause;
       const kind: FailureKind = isTimeout(cause) ? "timeout" : "network";
@@ -83,15 +91,6 @@ export function createHttpTransport(
       clearTimeout(timer);
       request.signal?.removeEventListener("abort", onExternalAbort);
     }
-
-    if (!response.ok) {
-      throw httpError(response, endpoint.url);
-    }
-
-    const raw = await response.text();
-    const parsed = safeParse(raw, endpoint.url);
-    assertHealthyRpcResult(parsed, endpoint.url);
-    return parsed as TResponse;
   };
 }
 
